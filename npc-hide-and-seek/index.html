@@ -3,6 +3,7 @@
 <head>
 <meta name="robots" content="noindex">
 <meta charset="utf-8">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; img-src data:; font-src data:; connect-src https://npc-hide-and-seek.claudia-games.workers.dev wss://npc-hide-and-seek.claudia-games.workers.dev; base-uri 'none'; form-action 'none'">
 <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover, user-scalable=no">
 <meta name="theme-color" content="#7BD07A">
 <title>AI 숨바꼭질</title>
@@ -601,7 +602,7 @@ window.GAME = window.GAME || {};
     } catch (e) { return { ok: false, why: 'network' }; } finally { clearTimeout(tm); }
   }
   // 암호는 이 주소들에만 보낸다: 이 PC의 서버, 우리 workers.dev
-  const passBaseOk = (base) => /^http:\/\/(127\.0\.0\.1|localhost)(:\d+)?\/?$/.test(base) || /^https:\/\/npc-hide-and-seek\.[a-z0-9-]+\.workers\.dev\/?$/.test(base);
+  const passBaseOk = (base) => /^http:\/\/(127\.0\.0\.1|localhost)(:\d+)?\/?$/.test(base) || /^https:\/\/npc-hide-and-seek\.claudia-games\.workers\.dev\/?$/.test(base);
   const createRoom = (base, body) => {
     if (body && typeof body.pass === 'string' && body.pass && !passBaseOk(String(base))) return Promise.resolve({ ok: false, why: 'passhost' });
     return post(base, '/api/rooms', body);
