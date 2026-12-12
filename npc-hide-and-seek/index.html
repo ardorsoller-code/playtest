@@ -1502,6 +1502,7 @@ const APP_VERSION = '0.0.1';
   function enterRoom(code) {
     if (room) leaveRoom();
     room = { code, me: null, players: [], gone: [], phase: 'lobby', round: null };
+    setRoomUrl(code); // 새로 고침해도 같은 방, 같은 자리로 돌아온다(기기 번호는 탭에 둔다)
     const names = (p) => { const q = room && (room.players.find((x) => x.p === p) || room.gone.find((x) => x.p === p)); return q ? GAME.nick(q.nick) : '?'; };
     room.names = names;
     // 기기 번호는 방마다 새로 만들고 이 탭이 열려 있는 동안만 둔다(새로 고침해도 같은 자리로 돌아온다. 저장 키 nha.)
@@ -1516,7 +1517,8 @@ const APP_VERSION = '0.0.1';
     show('lobby'); renderLobby();
     if (!state.seenEarphone) { state.seenEarphone = true; save(); setTimeout(() => note(GAME.t('earphone')), 600); }
   }
-  function leaveRoom() { const r = room; room = null; if (r) r.net.close(); BOARD.stop(); $('count').hidden = true; show('home'); }
+  function leaveRoom() { const r = room; room = null; if (r) r.net.close(); BOARD.stop(); $('count').hidden = true; setRoomUrl(null); show('home'); }
+  function setRoomUrl(code) { try { const u = new URL(location.href); if (code) u.searchParams.set('room', code); else u.searchParams.delete('room'); history.replaceState(null, '', u); } catch (e) { /* 주소를 못 바꾸는 곳(파일로 연 판)은 그냥 둔다 */ } }
   let countTimer = 0;
   function onJson(m) {
     if (!room) return;
