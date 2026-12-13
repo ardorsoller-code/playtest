@@ -1876,6 +1876,7 @@ window.GAME = window.GAME || {};
   // 그리기
   // 맵 밖 덤불 띠(DESIGN.md 3장 '카메라'): 맵 둘레 바깥에 덤불을 세 줄 엇갈려 심는다. 그리기만 하고 몸은 없다(맵 끝은 판 계산이 막는다)
   const BAND = {};
+  const BAND_T = 2.5, BAND_B = 2.9, BAND_X = 2.8; // 맵 밖 덤불 띠가 맵 끝에서 나가는 칸(위, 아래, 옆, 그림 크기 포함)
   function bandOf(M) {
     if (BAND[M.id]) return BAND[M.id];
     const W = SIM.MAP_W, H = SIM.MAP_H, out = [];
@@ -1939,8 +1940,8 @@ window.GAME = window.GAME || {};
     const { W, H, DPR } = V;
     let z = H / 9, cx, cy;
     if (B.mode === 'result') { // 결과: 맵 전체
-      const box = resultBox(H), k = Math.min(1, (now - B.resultAt) / 1200), e = k * k * (3 - 2 * k), zf = Math.min((W - 48) / SIM.MAP_W, (box.bot - box.top) / SIM.MAP_H);
-      const cyF = SIM.MAP_H / 2 - ((box.top + box.bot) / 2 - H / 2) / zf; // 큰 제목 아래와 단추 위 사이에 맵이 들어가게
+      const box = resultBox(H), k = Math.min(1, (now - B.resultAt) / 1200), e = k * k * (3 - 2 * k), zf = Math.min((W - 48) / (SIM.MAP_W + 2 * BAND_X), (box.bot - box.top) / (SIM.MAP_H + BAND_T + BAND_B));
+      const cyF = (SIM.MAP_H + BAND_B - BAND_T) / 2 - ((box.top + box.bot) / 2 - H / 2) / zf; // 덤불 띠까지 큰 제목 아래와 단추 위 사이에 들어가게
       z = z + (zf - z) * e; cx = B.look.x + (SIM.MAP_W / 2 - B.look.x) * e; cy = B.look.y + (cyF - B.look.y) * e;
     } else if (B.mode === 'watch') { cx = B.look.x; cy = B.look.y; }
     else if (B.me) { cx = B.me.x; cy = B.me.y - 0.5; B.look.x = cx; B.look.y = cy; }
