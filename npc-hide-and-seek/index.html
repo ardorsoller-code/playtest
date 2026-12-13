@@ -731,7 +731,7 @@ window.GAME = window.GAME || {};
       if (!a) { a = snaps[0]; b = snaps[0]; }
       const ta = a.tick * P.TICK_MS, tb = b.tick * P.TICK_MS;
       const k = tb > ta ? Math.max(0, Math.min((t - ta) / (tb - ta), 1 + INTERP_MS / (tb - ta))) : 0;
-      return { a: a.d, b: b.d, k, last: last.d };
+      return { a: a.d, b: b.d, k, last: last.d, prev: (snaps[snaps.length - 2] || last).d };
     }
 
     function sendInput(dir, walking) {
@@ -746,7 +746,7 @@ window.GAME = window.GAME || {};
     const toLocal = (serverMs) => serverMs - clock.offset; // 서버 시각을 기기 performance.now() 축으로
     function close() { done = true; clearInterval(pingTimer); clearInterval(deadTimer); if (ws) ws.close(1000); }
 
-    return { view, sendInput, sendJson, serverNow, toLocal, close, stats };
+    return { view, sendInput, sendJson, serverNow, toLocal, close, stats, rtt };
   }
 
   const api = { connect, createRoom, passBaseOk, randomDev, INTERP_MS };
@@ -756,7 +756,7 @@ window.GAME = window.GAME || {};
 </script>
 <script>
 // 판 계산: 이동, NPC, 호루라기, 잡기, 시간, 승패. 화면과 통신을 모른다. 서버의 방과 기기 안 연습이 같은 파일을 쓴다.
-// 짜임과 수치의 이유: docs/work/round.md 1장. 단위는 캐릭터 키 1, 시간은 초.
+// 짜임: README.md '판과 방의 짜임', 규칙: docs/game.md. 단위는 캐릭터 키 1, 시간은 초.
 // 고정된 제약: NPC는 사람과 같은 입력 길로 (방향, 걷기)만 내고, 모두 같은 move()를 지난다(CLAUDE.md '고정된 제약').
 (function (root) {
   'use strict';
@@ -785,8 +785,10 @@ window.GAME = window.GAME || {};
   const BLIND = 5, WHISTLE_LEAD = 0.8, WHISTLE_HOLD = 2, WHISTLE_COOL = 20;
   const WHISTLE_SPREAD = [-0.2, 0.5]; // NPC가 멈추는 때: 소리 끝 기준(초). 노트 A에서 잰 서버 쪽 폭 0.07초로 시작값 유지
   const MISS_PENALTY = 10, MISS_STUN = 1.5, SURPRISE = 1.2, CAUGHT_SHOW = 1.4;
-  const SPACE = 0.35;              // 서 있는 캐릭터끼리 이보다 가까우면 비켜 선다
-  const FAR = 10;                  // 처음 흩어 놓을 때 술래에게서 떨어지는 거리(화면 한 장 남짓)
+  // 캐릭터끼리의 몸: 발밑 타원(가로 반지름 BODY_X, 세로는 그 1/BODY_Q). 그림이 옆으로 넓고 위아래로는 앞뒤에 겹쳐 서도 어색하지 않아서
+  const BODY_X = 0.25, BODY_Q = 1.5, BODY_D = BODY_X * 2; // 옆으로 0.5, 앞뒤로 0.33 떨어져 선다
+  const SLIDE_MIN = 0.6;           // 부딪혀 미끄러질 때 걸음의 이 배는 간다(정면으로 만나면 저마다 오른쪽으로 비켜 간다)
+  const FAR = 10;                 // 처음 흩어 놓을 때 술래에게서 떨어지는 거리(화면 한 장 남짓)
   const F_WALK = 1, F_SURPRISE = 2, F_GONE = 4;
 
   function blocked(x, y) {
@@ -800,13 +802,46 @@ window.GAME = window.GAME || {};
   const toRad = (b) => (b / 256) * Math.PI * 2;
   const toByte = (rad) => ((Math.round((rad / (Math.PI * 2)) * 256) % 256) + 256) % 256;
 
+  // 몸 거리: 발밑 타원을 원으로 펴서 잰다(세로를 BODY_Q배)
+  const bodyDist = (x, y, o) => Math.hypot(x - o.x, (y - o.y) * BODY_Q);
+  // (x, y)로 가면 누군가에게 더 파고드는가. 이미 겹쳐 있어도 멀어지는 쪽은 막지 않는다(겹친 채로 서로 묶이지 않게)
+  function bump(c, x, y, bodies) {
+    if (!bodies) return null;
+    let hit = null, hd = BODY_D;
+    for (const o of bodies) {
+      if (o === c || Math.abs(x - o.x) >= BODY_D || Math.abs(y - o.y) >= BODY_D) continue;
+      const d = bodyDist(x, y, o);
+      if (d < hd && d < bodyDist(c.x, c.y, o)) { hit = o; hd = d; }
+    }
+    return hit;
+  }
   // 사람, NPC, 술래가 함께 지나는 이동. 방향만 받고 속도는 하나. 막힌 축은 서고 다른 축으로 미끄러진다.
+  // bodies: 막히는 다른 캐릭터들(자기 자신이 들어 있어도 된다). 부딪히면 상대를 밀지 않고 내가 상대의 둘레로 미끄러진다.
   // 돌려주는 값: 원래 걸음의 몇 배를 갔는지(벽에 막히면 0에 가깝다)
-  function move(c, dir, speed, dt) {
-    const a = toRad(dir), dx = Math.cos(a) * speed * dt, dy = Math.sin(a) * speed * dt;
+  function move(c, dir, speed, dt, bodies) {
+    const a = toRad(dir), step = speed * dt;
+    let dx = Math.cos(a) * step, dy = Math.sin(a) * step;
+    const o = bump(c, c.x + dx, c.y + dy, bodies);
+    if (o) {
+      // 펴진 공간에서 상대 쪽으로 가는 몫을 빼고 둘레 방향으로만 간다. 거의 정면이면 내 오른쪽으로 비켜 간다(누구나 같은 쪽)
+      let nx = c.x - o.x, ny = (c.y - o.y) * BODY_Q;
+      const nl = Math.hypot(nx, ny) || 1; nx /= nl; ny /= nl;
+      const vx = dx, vy = dy * BODY_Q, vl = Math.hypot(vx, vy);
+      let tx = -ny, ty = nx, vt = vx * tx + vy * ty;
+      if (Math.abs(vt) < 0.2 * vl) { if (tx * -vy + ty * vx < 0) { tx = -tx; ty = -ty; } vt = Math.abs(vt); }
+      else if (vt < 0) { tx = -tx; ty = -ty; vt = -vt; }
+      // 실제 걸음으로 되돌린다: 둘레 방향 몫과 SLIDE_MIN 가운데 큰 것, 걸음보다 빠르지는 않게
+      const ux = tx, uy = ty / BODY_Q, ul = Math.hypot(ux, uy), r = Math.min(step, Math.max(vt * ul, SLIDE_MIN * step));
+      dx = ux / ul * r; dy = uy / ul * r;
+      if (bump(c, c.x + dx, c.y + dy, bodies)) { dx = 0; dy = 0; } // 둘 사이에 끼면 선다
+    }
     const ox = c.x, oy = c.y;
-    if (!blocked(c.x + dx, c.y)) c.x += dx;
-    if (!blocked(c.x, c.y + dy)) c.y += dy;
+    // 통째로 갈 수 있으면 간다(미끄러진 걸음을 축으로 쪼개면 한 축이 몸에 걸려 0.6배 밑으로 떨어진다). 못 가면 벽에서처럼 축마다
+    if (!blocked(c.x + dx, c.y + dy) && !bump(c, c.x + dx, c.y + dy, bodies)) { c.x += dx; c.y += dy; }
+    else {
+      if (!blocked(c.x + dx, c.y) && !bump(c, c.x + dx, c.y, bodies)) c.x += dx;
+      if (!blocked(c.x, c.y + dy) && !bump(c, c.x, c.y + dy, bodies)) c.y += dy;
+    }
     const moved = Math.hypot(c.x - ox, c.y - oy);
     c.walking = moved > speed * dt * 0.1;
     if (c.walking) c.face = dir;
@@ -831,7 +866,7 @@ window.GAME = window.GAME || {};
     function spot() {
       for (let k = 0; k < 500; k++) {
         const x = rnd(0.8, MAP_W - 0.8), y = rnd(1.2, MAP_H - 0.6);
-        if (blocked(x, y) || Math.hypot(x - sx, y - sy) < FAR) continue;
+        if (blocked(x, y) || Math.hypot(x - sx, y - sy) < FAR || chars.some((o) => bodyDist(x, y, o) < BODY_D)) continue;
         return [x, y];
       }
       return [MAP_W - 2, MAP_H - 2];
@@ -877,6 +912,7 @@ window.GAME = window.GAME || {};
       S.t += dt;
       const t = S.t;
       if (S.phase === 'blind' && t >= S.blindUntil) S.phase = 'seek';
+      const bodies = chars.filter((c) => !c.gone); // 잡혀서 놀란 몸짓을 하는 동안에도 몸은 있다
       for (let i = 0; i < chars.length; i++) {
         const c = chars[i];
         if (c.gone) continue;
@@ -888,29 +924,12 @@ window.GAME = window.GAME || {};
         else if (c.surpriseUntil > t) want = null;
         else want = think(c, dt);
         if (want && want.walking) {
-          const k = move(c, want.dir, c.kind === 'seeker' ? SEEK : WALK, dt);
+          const k = move(c, want.dir, c.kind === 'seeker' ? SEEK : WALK, dt, bodies);
           if (k < 0.5 && !c.human && c.brain) { c.brain.st = 'stand'; c.brain.tm = rnd(0.5, 2); } // 벽에 막히면 섰다가 다시 뽑는다
         } else c.walking = false;
       }
-      spread(dt);
       if (S.phase === 'seek' && t >= S.endsAt) finish(S.hiderSlots.some((i) => !chars[i].removed && chars[i].caughtAt < 0) ? 'hiders' : 'seeker');
     }
-    // 서 있는 캐릭터끼리 겹치지 않게 살짝 민다(걷는 캐릭터는 겹쳐 지나간다). 사람과 NPC가 같다
-    function spread(dt) {
-      const n = chars.length, push = 0.6 * dt;
-      for (let i = 0; i < n; i++) {
-        const a = chars[i]; if (a.walking || a.gone || a.kind === 'seeker') continue;
-        for (let j = i + 1; j < n; j++) {
-          const b = chars[j]; if (b.walking || b.gone || b.kind === 'seeker') continue;
-          const dx = b.x - a.x, dy = b.y - a.y, d2 = dx * dx + dy * dy;
-          if (d2 >= SPACE * SPACE || d2 === 0) continue;
-          const d = Math.sqrt(d2), k = push * (SPACE - d) / SPACE / d;
-          if (!blocked(a.x - dx * k, a.y - dy * k)) { a.x -= dx * k; a.y -= dy * k; }
-          if (!blocked(b.x + dx * k, b.y + dy * k)) { b.x += dx * k; b.y += dy * k; }
-        }
-      }
-    }
-
     function whistle() {
       if (S.phase !== 'seek' || S.t < S.coolUntil) return null;
       const ends = S.t + WHISTLE_LEAD;
@@ -953,7 +972,7 @@ window.GAME = window.GAME || {};
       speed: WALK, seekSpeed: SEEK });
   }
 
-  const api = { createSim, move, blocked, MAP_W, MAP_H, TILE_W, TILE_H, COLS, ROWS, OB, WALK, SEEK, REACH, BLIND, WHISTLE_LEAD,
+  const api = { createSim, move, blocked, bodyDist, BODY_D, BODY_Q, MAP_W, MAP_H, TILE_W, TILE_H, COLS, ROWS, OB, WALK, SEEK, REACH, BLIND, WHISTLE_LEAD,
     WHISTLE_HOLD, WHISTLE_COOL, WHISTLE_SPREAD, MISS_PENALTY, MISS_STUN, SURPRISE, CAUGHT_SHOW, F_WALK, F_SURPRISE, F_GONE, toRad, toByte };
   if (typeof module === 'object' && module.exports) module.exports = api;
   else { root.GAME = root.GAME || {}; root.GAME.sim = api; }
@@ -1111,7 +1130,8 @@ window.GAME = window.GAME || {};
     const d = dir == null ? (B.me ? B.me.face : 0) : dir;
     if (B.sent && B.sent.dir === d && B.sent.walking === walking) { B.pending = null; return; }
     if (now - B.sentAt < 100) { B.pending = { dir: d, walking }; return; }
-    B.net.sendInput(d, walking); B.sent = { dir: d, walking }; B.sentAt = now; B.pending = null;
+    const seq = B.net.sendInput(d, walking); B.sent = { dir: d, walking }; B.sentAt = now; B.pending = null;
+    B.seqAt.set(seq, now); if (B.seqAt.size > 100) B.seqAt.delete(B.seqAt.keys().next().value);
   }
 
   // 받은 스냅숏을 잇는다: 나는 먼저 움직인 위치, 남은 0.1초 늦은 위치
@@ -1123,7 +1143,17 @@ window.GAME = window.GAME || {};
       const ax = a.n === n ? a.xs[i] : b.xs[i], ay = a.n === n ? a.ys[i] : b.ys[i];
       out[i] = { i, x: ax + (b.xs[i] - ax) * k, y: ay + (b.ys[i] - ay) * k, face: b.faces[i], flags: b.flags[i] };
     }
-    return { list: out, last: v.last };
+    return { list: out, last: v.last, prev: v.prev };
+  }
+  function bodiesAhead(snap, me) {
+    const L = snap.last, Pv = snap.prev, n = L.n, dk = Pv && Pv.n === n ? Math.max(1, L.tick - Pv.tick) : 0;
+    const lead = Math.min(0.3, B.net.rtt() / 1000 * 0.5) * GAME.net.protocol.TICK_HZ, out = [];
+    for (let j = 0; j < n; j++) {
+      if (j === me || (L.flags[j] & SIM.F_GONE)) continue;
+      const vx = dk ? (L.xs[j] - Pv.xs[j]) / dk : 0, vy = dk ? (L.ys[j] - Pv.ys[j]) / dk : 0;
+      out.push({ x: L.xs[j] + vx * lead, y: L.ys[j] + vy * lead });
+    }
+    return out;
   }
   function canMove(now) {
     if (!B.me || B.mode !== 'play') return false;
@@ -1141,12 +1171,26 @@ window.GAME = window.GAME || {};
       if (dir == null) { B.me.x = sx; B.me.y = sy; B.me.face = L.faces[i]; B.me.walking = (L.flags[i] & SIM.F_WALK) !== 0; return; }
       B.attached = true;
     }
-    if (dir != null) SIM.move(B.me, dir, B.role === 'seeker' ? SIM.SEEK : SIM.WALK, dt); else B.me.walking = false;
+    // 남의 몸에도 서버와 같게 막힌다. 내 조작이 서버에 닿을 때 남이 있을 자리(마지막 스냅숏 + 걸음 x 왕복의 절반)로 잰다
+    if (dir != null) SIM.move(B.me, dir, B.role === 'seeker' ? SIM.SEEK : SIM.WALK, dt, bodiesAhead(snap, i));
+    else B.me.walking = false;
     pushInput(dir, dir != null, now);
     if (B.pending && now - B.sentAt >= 100) pushInput(B.pending.dir, B.pending.walking, now);
-    // 맞추기: 크게 어긋나면 서버 위치로, 서 있을 때는 서버 위치로 천천히 다가간다(벽, 비켜 서기)
+    // 맞추기: 크게 어긋나면 서버 위치로, 서 있을 때는 서버 위치로 천천히 다가간다(벽, 남의 몸)
+    // 서버와 맞추기: 스냅숏은 내 조작 몇 번을 몇 틱 먹은 위치인지 알려 준다. 그 조작을 보낸 때 + 그 틱만큼 뒤의 내 예측 위치와 견줘
+    // 어긋난 만큼(부딪힌 결과가 서버와 다를 때) 천천히 메운다. 남은 예측 길도 같이 옮긴다
+    const tr = B.trail;
+    tr.push({ t: now, x: B.me.x, y: B.me.y }); while (tr.length && tr[0].t < now - 1500) tr.shift();
+    const t0 = B.seqAt.get(L.lastSeq);
+    if (t0 != null) {
+      const tref = t0 + L.since * GAME.net.protocol.TICK_MS;
+      let bp = null, bd = 1e9;
+      for (const p of tr) { const d = Math.abs(p.t - tref); if (d < bd) { bd = d; bp = p; } }
+      const ex = bp ? sx - bp.x : 0, ey = bp ? sy - bp.y : 0;
+      if (Math.hypot(ex, ey) > 0.05) { const k = Math.min(1, dt * 10), ox = ex * k, oy = ey * k; B.me.x += ox; B.me.y += oy; for (const p of tr) { p.x += ox; p.y += oy; } }
+    }
     const err = Math.hypot(B.me.x - sx, B.me.y - sy);
-    if (err > 1.2) { B.me.x = sx; B.me.y = sy; }
+    if (err > 1.2) { B.me.x = sx; B.me.y = sy; tr.length = 0; }
     else if (!B.me.walking && L.since >= 2) { const k = Math.min(1, dt * 6); B.me.x += (sx - B.me.x) * k; B.me.y += (sy - B.me.y) * k; }
   }
 
@@ -1347,7 +1391,7 @@ window.GAME = window.GAME || {};
     // 판이 시작되거나, 판 중에 다시 이었을 때
     start(net, m, names, note) {
       const now = performance.now();
-      B = { net, names, note, role: m.role, you: m.you, seeker: m.seeker, n: m.n, left: m.left, me: null, mode: 'play', look: { x: SIM.MAP_W / 2, y: SIM.MAP_H / 2 },
+      B = { net, names, note, role: m.role, you: m.you, seeker: m.seeker, n: m.n, left: m.left, me: null, trail: [], seqAt: new Map(), mode: 'play', look: { x: SIM.MAP_W / 2, y: SIM.MAP_H / 2 },
         sv: { blind: m.blindUntil, ends: m.endsAt, cool: m.coolUntil, whistle: null, s: m.s }, // 서버 시각으로 두고 틱마다 지금 시계 차이로 바꾼다
         blindLocal: 0, endsLocal: 0, coolLocal: 0, stunLocal: 0, whistleLocal: 0, markUntil: 0, attached: false,
         sent: null, sentAt: 0, pending: null, target: null, picked: null, pickedUntil: 0, pose: 0, dusk: 0, tickSec: 11, caughtSet: new Set(), lastList: null,
@@ -1419,7 +1463,7 @@ window.GAME = window.GAME || {};
 </script>
 <script>
 // AI 숨바꼭질 시작점: 화면 넘기기(홈, 대기실, 판), 서버와 잇기, 저장, 설정. 화면 글자는 text.js, 화면 틀은 css/tokens.css.
-// 방의 흐름: docs/work/round.md 2장. 판 화면은 game/board.js, 소리는 game/sound.js.
+// 방의 흐름: README.md '판과 방의 짜임'. 판 화면은 game/board.js, 소리는 game/sound.js.
 const APP_VERSION = '0.0.1';
 (function () {
   'use strict';
